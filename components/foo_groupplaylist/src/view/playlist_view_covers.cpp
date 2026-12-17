@@ -252,8 +252,11 @@ void PlaylistView::RenderInfoLines(size_t block, const CRect& blockRect, CDCHand
 
 // Picked lines: a name in a paler colour, and the values lined up after the longest name. A line that gives nothing for
 // this cover is left out, so the lines below move up instead of leaving a gap.
+// A line with its own pattern shows the first value any track of the cover gives, so a field set on one track only,
+// such as a rating, still shows.
 void PlaylistView::RenderPickedInfoLines(size_t block, const CRect& blockRect, CDCHandle dc) {
 	const size_t item = m_groups.BlockAt(block).firstItem;
+	const size_t end = item + m_groups.BlockSize(block);
 	pfc::string8_fastalloc text;
 	std::vector<std::string> patternParts;
 	bool patternFormatted = false;
@@ -266,8 +269,10 @@ void PlaylistView::RenderPickedInfoLines(size_t block, const CRect& blockRect, C
 	for (const InfoLine& line : m_infoLines) {
 		std::string value;
 		if (line.script.is_valid()) {
-			FormatShown(item, line.script, text);
-			value = text.c_str();
+			for (size_t track = item; track < end && WithoutColorMarks(value).empty(); ++track) {
+				FormatShown(track, line.script, text);
+				value = text.c_str();
+			}
 		} else {
 			if (!patternFormatted) {
 				m_playlists->activeplaylist_item_format_title(item, nullptr, text, m_blockScript, nullptr, playback_control::display_level_none);

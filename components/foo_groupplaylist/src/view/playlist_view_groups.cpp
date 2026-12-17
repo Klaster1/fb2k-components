@@ -257,8 +257,14 @@ std::string PlaylistView::InfoValue(size_t block, const std::string& entry) cons
 	if (const std::optional<std::string> whole = WholePatternOf(entry)) {
 		titleformat_object::ptr script;
 		titleformat_compiler::get()->compile_safe(script, WithColorMarks(*whole).c_str());
-		m_playlists->activeplaylist_item_format_title(item, nullptr, text, script, nullptr, playback_control::display_level_none);
-		return text.c_str();
+		// The first value any track of the cover gives, as RenderPickedInfoLines draws it.
+		const size_t end = item + m_groups.BlockSize(block);
+		std::string value;
+		for (size_t track = item; track < end && WithoutColorMarks(value).empty(); ++track) {
+			m_playlists->activeplaylist_item_format_title(track, nullptr, text, script, nullptr, playback_control::display_level_none);
+			value = text.c_str();
+		}
+		return value;
 	}
 	m_playlists->activeplaylist_item_format_title(item, nullptr, text, m_blockScript, nullptr, playback_control::display_level_none);
 	const std::vector<std::string> parts = PatternLines(text.c_str());
