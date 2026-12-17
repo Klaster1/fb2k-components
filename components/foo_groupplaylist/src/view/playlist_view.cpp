@@ -105,6 +105,7 @@ void PlaylistView::OnPlaylistContentChanged() {
 	m_groupFocus = SIZE_MAX;
 	RebuildGroups();
 	ReloadData();
+	ForgetWarmRows();
 }
 
 void PlaylistView::OnDestroy() {
@@ -381,6 +382,7 @@ void PlaylistView::on_items_modified(const bit_array&) {
 
 void PlaylistView::on_items_modified_fromplayback(const bit_array& mask, play_control::t_display_level) {
 	ReloadItems(mask);
+	ForgetWarmRows();
 }
 
 void PlaylistView::on_items_replaced(const bit_array&, const pfc::list_base_const_t<playlist_callback::t_on_items_replaced_entry>&) {

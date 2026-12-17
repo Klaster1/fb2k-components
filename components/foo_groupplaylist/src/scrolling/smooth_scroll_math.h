@@ -85,13 +85,6 @@ inline bool MomentumDone(const Momentum& momentum) {
 	return std::abs(momentum.velocityPxPerMs) * momentum.tauMs < 0.5;
 }
 
-// How many display refreshes the timing thread waits out before the next frame: only the whole refreshes that painting
-// takes longer than. (ui_helpers skips already at half a refresh; on a laptop whose frames take 9 ms at 60 Hz that
-// halved the frame rate.)
-inline int RefreshesToSkip(double averagePaintMs, double shortestRefreshMs) {
-	return (std::max)(0, static_cast<int>(averagePaintMs / shortestRefreshMs));
-}
-
 // What the last wheel messages were, to tell a mouse wheel from a precision touchpad.
 struct WheelHistory {
 	std::optional<uint64_t> lastTickMs;

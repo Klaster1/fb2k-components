@@ -25,6 +25,15 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer
 $msbuild = & $vswhere -products * -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
 if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio 2022 Build Tools.' }
 
+# The fork's changes to the SDK's libPPUI, applied to foobar2000_SDK once. A patch that is in place already is left as it is.
+foreach ($patch in Get-ChildItem (Join-Path $PSScriptRoot 'sdk-patches') -Filter *.patch) {
+	git -C $repo apply --directory=foobar2000_SDK --reverse --check $patch.FullName 2>$null
+	if ($LASTEXITCODE -eq 0) { continue }
+	git -C $repo apply --directory=foobar2000_SDK $patch.FullName
+	if ($LASTEXITCODE -ne 0) { throw "The SDK patch $($patch.Name) does not apply to foobar2000_SDK. Nothing was built." }
+	Write-Output "Applied $($patch.Name) to foobar2000_SDK"
+}
+
 & (Join-Path $PSScriptRoot 'check-ui-text.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Some interface texts have no Korean text. Nothing was deployed.' }
 

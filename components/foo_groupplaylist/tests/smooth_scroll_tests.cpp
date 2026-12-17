@@ -155,18 +155,6 @@ void TheStepAndTheMaximumShapeTheAcceleration() {
 	CHECK(AccelerationFactor(3) == 1.0 + 0.4 * 3);
 }
 
-// Only whole refreshes are skipped, so frames that take less than a refresh skip none: the 9 ms frames of a 60 Hz
-// laptop kept their full frame rate only after ui_helpers's half-refresh threshold was dropped.
-void PaintingSkipsOnlyTheWholeRefreshesItTakes() {
-	CHECK(RefreshesToSkip(9.0, 16.7) == 0);
-	CHECK(RefreshesToSkip(16.6, 16.7) == 0);
-	CHECK(RefreshesToSkip(17.0, 16.7) == 1);
-	CHECK(RefreshesToSkip(40.0, 16.7) == 2);
-	CHECK(RefreshesToSkip(0.0, 16.7) == 0);
-	// Before a refresh is measured the shortest one is the largest number, and nothing is skipped.
-	CHECK(RefreshesToSkip(5.0, std::numeric_limits<double>::max()) == 0);
-}
-
 // As fast as the list control's own drop scrolling, a 25 ms step at a time, and still outside the zone.
 void DropScrollingKeepsTheListControlsSpeed() {
 	CHECK(DropScrollSpeedPxPerMs(0, 38, 96) == 0);
@@ -207,7 +195,6 @@ void RunSmoothScrollTests() {
 	ANewFrictionKeepsTheCoastingThatIsLeft();
 	TheQuickGapDecidesWhichNotchesAccelerate();
 	TheStepAndTheMaximumShapeTheAcceleration();
-	PaintingSkipsOnlyTheWholeRefreshesItTakes();
 	DropScrollingKeepsTheListControlsSpeed();
 	HoldingAtTheEdgeSpeedsUp();
 	DropScrollingEasesIntoItsSpeed();

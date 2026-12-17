@@ -288,7 +288,7 @@ void PlaylistView::DrawColumnFrame() {
 // The slides are drawn once per display refresh, on the thread that times smooth scrolling (smooth_scroll.h).
 void PlaylistView::StartColumnClock() {
 	const HWND wnd = m_hWnd;
-	m_columnClock.Start([wnd] { SendMessageTimeout(wnd, kColumnSlideMessage, 0, 0, SMTO_BLOCK, 50, nullptr); });
+	m_columnClock.Start([wnd](double) { SendMessageTimeout(wnd, kColumnSlideMessage, 0, 0, SMTO_BLOCK, 50, nullptr); });
 }
 
 LRESULT PlaylistView::OnColumnSlideFrame(UINT, WPARAM, LPARAM, BOOL&) {
@@ -298,7 +298,7 @@ LRESULT PlaylistView::OnColumnSlideFrame(UINT, WPARAM, LPARAM, BOOL&) {
 
 void PlaylistView::StartEffectClock() {
 	const HWND wnd = m_hWnd;
-	if (wnd) m_effectClock.Start([wnd] { SendMessageTimeout(wnd, kEffectFrameMessage, 0, 0, SMTO_BLOCK, 50, nullptr); });
+	if (wnd) m_effectClock.Start([wnd](double) { SendMessageTimeout(wnd, kEffectFrameMessage, 0, 0, SMTO_BLOCK, 50, nullptr); });
 }
 
 // One frame of every animation that runs. Painting a fading cover or a popping cell asks for the next frame again
@@ -315,8 +315,14 @@ LRESULT PlaylistView::OnEffectFrame(UINT, WPARAM, LPARAM, BOOL&) {
 		}
 	}
 	if (m_coversFading) {
+		// Only the cover column fades. Marking the whole panel drew every row again on each frame of the fade, and a
+		// scroll that brings in new covers fades them all the time.
 		m_coversFading = false;
-		Invalidate(FALSE);
+		if (GetItemCount() > 0 && GetColumnCount() > kCoverColumn) {
+			const CRect cell = GetSubItemRect(0, kCoverColumn);
+			const CRect client = GetClientRectHook();
+			InvalidateRect(CRect(cell.left, client.top, cell.right, client.bottom), FALSE);
+		}
 		running = true;
 	}
 	if (m_pop) {

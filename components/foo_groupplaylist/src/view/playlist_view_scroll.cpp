@@ -28,18 +28,49 @@ void PlaylistView::RestoreScrollPosition() {
 // The window scrolls by moving its pixels, which moves the pinned header and the covers with the rows.
 // They are drawn again in their place.
 void PlaylistView::OnViewOriginChange(CPoint delta) {
+	// The rows around the new place are drawn ahead once the panel is idle.
+	if (m_hWnd) SetTimer(kWarmTimer, kWarmIdleMs, nullptr);
+	// The copy of the picture moves as the rows did. When the list control marked the whole panel for this move
+	// (FixedOverlayPresent), only the strip the move uncovered is drawn, and the whole copy goes to the screen.
+	const bool movesBuffer = std::exchange(m_scrollMovesBuffer, false);
+	if (m_paintBuffer.dc && m_hWnd) {
+		CRect client;
+		GetClientRect(client);
+		m_paintBuffer.dc.ScrollDC(-delta.x, -delta.y, client, client, nullptr, nullptr);
+		CRect kept = client;
+		kept.OffsetRect(-delta.x, -delta.y);
+		kept.IntersectRect(kept, client);
+		CRgn uncovered;
+		uncovered.CreateRectRgnIndirect(client);
+		CRgn keptRegion;
+		keptRegion.CreateRectRgnIndirect(kept);
+		uncovered.CombineRgn(keptRegion, RGN_DIFF);
+		if (movesBuffer) {
+			ValidateRect(nullptr);
+			InvalidateRgn(uncovered, FALSE);
+			MarkScrolled(uncovered);
+			m_blitWholeBuffer = true;
+		}
+	}
 	__super::OnViewOriginChange(delta);
 	// Any other move (scroll bar, keys, a jump to the playing track, another playlist) ends a wheel animation where it is.
 	if (!m_animatingWheel && m_smoothScroll && m_smoothScroll->IsAnimating()) m_smoothScroll->AbandonAnimation();
 	if (!m_settings.pinHeaders || delta.y == 0 || !m_hWnd) return;
 	const CRect client = GetClientRectHook();
+	// Scrolling up moves the header's old pixels down, below its place, so that strip is drawn again too.
 	CRect band = client;
-	band.bottom = (std::min)(client.bottom, client.top + GetGroupHeaderHeight() + std::abs(delta.y));
+	band.bottom = (std::min)(client.bottom, client.top + GetGroupHeaderHeight() + (delta.y < 0 ? -delta.y : 0));
 	InvalidateRect(band, FALSE);
+	MarkScrolled(band);
 	if (GetItemCount() == 0 || GetColumnCount() < kFirstTrackColumn) return;
+	// Only a cover held under the pinned header stays in place while its rows move: below the header, as tall as the
+	// tallest cover with its info lines, plus the pixels the move shifted it by. Lower covers move with their rows.
+	const int pinnedHeight = (std::max)(Scaled(CoverColumnWidth(CoverSize())), m_blockLineCount * GetItemHeight());
+	const int pinnedBottom = (std::min)(static_cast<int>(client.bottom), static_cast<int>(client.top + GetGroupHeaderHeight() + pinnedHeight + std::abs(delta.y)));
 	for (size_t column = 0; column < kFirstTrackColumn; ++column) {
 		const CRect cell = GetSubItemRect(0, column);
-		InvalidateRect(CRect(cell.left, client.top, cell.right, client.bottom), FALSE);
+		InvalidateRect(CRect(cell.left, client.top, cell.right, pinnedBottom), FALSE);
+		MarkScrolled(CRect(cell.left, client.top, cell.right, pinnedBottom));
 	}
 }
 
@@ -95,8 +126,91 @@ LRESULT PlaylistView::OnSmoothWheel(UINT, WPARAM wheel, LPARAM point, BOOL& hand
 	return 0;
 }
 
-LRESULT PlaylistView::OnSmoothScrollFrame(UINT, WPARAM, LPARAM, BOOL&) {
-	if (m_smoothScroll) m_smoothScroll->OnMessage();
+LRESULT PlaylistView::OnSmoothScrollFrame(UINT, WPARAM, LPARAM shownUs, BOOL&) {
+	const double shownMs = static_cast<double>(shownUs) / 1000.0;
+	if (m_smoothScroll) m_smoothScroll->OnMessage(shownMs);
+	// The time left before the next frame draws the rows the view coasts toward. The pacing thread times this
+	// message as the frame's paint, so the drawing ahead runs in a message of its own.
+	if (m_smoothScroll && m_smoothScroll->IsAnimating()) {
+		PostMessage(kWarmMessage, 0, static_cast<LPARAM>(std::llround((shownMs - kWarmMarginMs) * 1000.0)));
+	}
+	return 0;
+}
+
+LRESULT PlaylistView::OnWarmMessage(UINT, WPARAM, LPARAM deadlineUs, BOOL&) {
+	if (m_smoothScroll && m_smoothScroll->IsAnimating()) {
+		WarmRows(static_cast<double>(deadlineUs) / 1000.0, m_smoothScroll->Direction());
+	}
+	return 0;
+}
+
+// Rows are drawn ahead in slabs of this many rows.
+constexpr int kWarmSlabRows = 2;
+
+// Draws the rows from the view's edges out to one screen above and below, until deadlineMs. The rows land in the row
+// cache; the scratch bitmap they are drawn into is thrown away.
+// direction picks the edge: -1 the top, 1 the bottom, 0 both. True when there is nothing left to draw.
+bool PlaylistView::WarmRows(double deadlineMs, int direction) {
+	if (!m_hWnd || GetItemCount() == 0 || GetDropMark() != SIZE_MAX) return true;
+	const CRect client = GetClientRectHook();
+	if (client.IsRectEmpty()) return true;
+	const CRect visible = GetVisibleRectAbs();
+	const int total = GetViewAreaRectAbs().Height();
+	if (!m_warm || m_warm->itemCount != GetItemCount() || m_warm->last < visible.top || m_warm->first > visible.bottom) {
+		m_warm = WarmRange{ static_cast<int>(visible.top), static_cast<int>(visible.bottom), GetItemCount() };
+	}
+	m_warm->first = (std::min)(m_warm->first, static_cast<int>(visible.top));
+	m_warm->last = (std::max)(m_warm->last, static_cast<int>(visible.bottom));
+	const int wantFirst = (std::max)(0, static_cast<int>(visible.top) - client.Height());
+	const int wantLast = (std::min)(total, static_cast<int>(visible.bottom) + client.Height());
+	const int slab = kWarmSlabRows * GetItemHeight();
+	{
+		CClientDC screen(m_hWnd);
+		m_warmBuffer.Fit(screen, CSize(client.Width(), slab));
+	}
+	pfc::vartoggle_t<bool> warming(m_warming, true);
+	while (NowMs() < deadlineMs) {
+		const bool down = direction >= 0 && m_warm->last < wantLast;
+		const bool up = direction <= 0 && m_warm->first > wantFirst;
+		if (!down && !up) return true;
+		// Both ways: the nearer edge first.
+		const bool goDown = down && (!up || m_warm->last - visible.bottom <= visible.top - m_warm->first);
+		CRect abs(0, 0, client.Width(), 0);
+		if (goDown) {
+			abs.top = m_warm->last;
+			abs.bottom = (std::min)(wantLast, m_warm->last + slab);
+			m_warm->last = abs.bottom;
+		} else {
+			abs.bottom = m_warm->first;
+			abs.top = (std::max)(wantFirst, m_warm->first - slab);
+			m_warm->first = abs.top;
+		}
+		CRect rect = RectAbsToClient(abs);
+		rect.left = client.left;
+		rect.right = client.right;
+		CDCHandle dc(m_warmBuffer.dc);
+		DCStateScope state(dc);
+		dc.SetViewportOrg(-rect.left, -rect.top);
+		dc.IntersectClipRect(rect);
+		RenderRect(rect, dc);
+	}
+	return false;
+}
+
+void PlaylistView::ForgetWarmRows() {
+	m_warm.reset();
+	ForgetDrawnRows();
+	if (m_hWnd) SetTimer(kWarmTimer, kWarmIdleMs, nullptr);
+}
+
+// At rest the rows around the view are drawn ahead a little at a time, while the panel has nothing else to do.
+LRESULT PlaylistView::OnWarmTimer(UINT, WPARAM timer, LPARAM, BOOL& handled) {
+	if (timer != kWarmTimer) {
+		handled = FALSE;
+		return 0;
+	}
+	if (m_smoothScroll && m_smoothScroll->IsAnimating()) return 0;
+	if (WarmRows(NowMs() + kWarmIdleSliceMs, 0)) KillTimer(kWarmTimer);
 	return 0;
 }
 

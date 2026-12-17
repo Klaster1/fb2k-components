@@ -213,7 +213,7 @@ void PlaylistView::RenderCover(size_t block, const CRect& blockRect, CDCHandle d
 		const int height = MulDiv(dimensions.bmHeight, size, madeForPixels);
 		// A cover that just arrived fades in; the effect clock draws it again until it is fully there.
 		const int opacity = FadeInOpacity(arrivedMs, NowMs(), kCoverFadeMs);
-		if (opacity < 255) {
+		if (opacity < 255 && !m_warming) {
 			m_coversFading = true;
 			StartEffectClock();
 		}
@@ -405,6 +405,7 @@ void PlaylistView::ResizeBlocks(TopRow top) {
 		lastRows.set(m_groups.BlockAt(block).firstItem + m_groups.BlockSize(block) - 1, true);
 	}
 	ReloadItems(lastRows);
+	ForgetWarmRows();
 	const size_t row = (std::min)(top.row, count - 1);
 	const int into = std::clamp(-top.offset, 0, (std::max)(0, GetItemHeightCached(row) - 1));
 	OnViewAreaChanged(CPoint(GetViewOrigin().x, GetItemOffsetAbs(row) + into));

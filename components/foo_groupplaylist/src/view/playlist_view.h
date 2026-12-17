@@ -131,6 +131,7 @@ public:
 		MESSAGE_HANDLER(WM_MOUSEWHEEL, OnStarMouseMove)
 		MESSAGE_HANDLER(WM_MOUSEWHEEL, OnSmoothWheel)
 		MESSAGE_HANDLER(kSmoothScrollMessage, OnSmoothScrollFrame)
+		MESSAGE_HANDLER(kWarmMessage, OnWarmMessage)
 		NOTIFY_CODE_HANDLER(HDN_BEGINDRAG, OnHeaderBeginDrag)
 		NOTIFY_CODE_HANDLER(HDN_ITEMCHANGING, OnHeaderItemChanging)
 		NOTIFY_CODE_HANDLER(HDN_BEGINTRACK, OnHeaderBeginTrack)
@@ -143,6 +144,9 @@ public:
 		MESSAGE_HANDLER(WM_TIMER, OnSortIndicatorTimer)
 		MESSAGE_HANDLER(WM_TIMER, OnSmoothScrollTimer)
 		MESSAGE_HANDLER(WM_TIMER, OnDropScrollTimer)
+		MESSAGE_HANDLER(WM_TIMER, OnWarmTimer)
+		MESSAGE_HANDLER(WM_PAINT, OnPaintFromBuffer)
+		MESSAGE_HANDLER(WM_ERASEBKGND, OnEraseBeforePaintFromBuffer)
 		CHAIN_MSG_MAP(CListControlWithSelectionBase)
 	END_MSG_MAP()
 
@@ -165,6 +169,34 @@ protected:
 	int GetItemHeight2Content(size_t item, int height) const override;
 	void RenderItem(t_size item, const CRect& itemRect, const CRect& updateRect, CDCHandle dc) override;
 	void RenderTrackRow(t_size item, const CRect& rowRect, const CRect& updateRect, CDCHandle dc);
+	void DrawTrackRow(t_size item, const CRect& rowRect, const CRect& updateRect, CDCHandle dc);
+	// Drawn track rows, kept as pixels in slots of one bitmap, so a scroll copies a row instead of drawing it again.
+	// A slot holds one row as it looked in one state (RowLook); any change of the row's content forgets it.
+	struct RowSlot {
+		size_t item = SIZE_MAX;
+		uint32_t look = 0;
+		uint64_t lastUse = 0;
+	};
+	struct RowCache {
+		CDC dc;
+		CBitmap bitmap;
+		HBITMAP old = nullptr;
+		CSize rowSize;
+		std::vector<RowSlot> slots;
+		std::unordered_map<size_t, size_t> slotOfItem;
+		uint64_t clock = 0;
+		~RowCache();
+		void Release();
+	};
+	RowCache m_rowCache;
+	std::optional<uint32_t> RowLook(t_size item) const;
+	void ForgetDrawnRows();
+	void ForgetDrawnRows(const CRgn& changed);
+	// The parts of the window this panel marked for drawing after a scroll. Everything else marked since the last paint
+	// is a change of content, and the drawn rows under it are forgotten (OnPaintFromBuffer).
+	CRgn m_scrollMarks;
+	void MarkScrolled(HRGN region);
+	void MarkScrolled(const CRect& rect);
 	COLORREF SelectionFill(bool focused) const;
 	// The user's own colour, or foobar2000's highlight colour so the text follows the colour scheme.
 	COLORREF HeaderTextColor() const;
@@ -558,6 +590,9 @@ private:
 	std::unordered_map<std::string, bool> m_withoutArtByPath;
 	// Smooth wheel scrolling (smooth_scroll.h). The helper is made on the first animated wheel turn.
 	static constexpr UINT kSmoothScrollMessage = WM_APP + 42;
+	// Posted after each frame: the rows ahead are drawn until the next frame is due (OnWarmMessage).
+	static constexpr UINT kWarmMessage = WM_APP + 47;
+	LRESULT OnWarmMessage(UINT, WPARAM, LPARAM deadlineUs, BOOL&);
 	static constexpr UINT_PTR kSmoothScrollTimer = 0x47504c53;
 	// Posted when the user lets go of a column divider, with the column in wParam,
 	// so the columns are rebuilt or refitted after the header is done with the drag.
@@ -580,6 +615,45 @@ private:
 	int m_dropScrollEdge = 0;
 	LRESULT OnSmoothWheel(UINT, WPARAM wheel, LPARAM point, BOOL& handled);
 	LRESULT OnSmoothScrollFrame(UINT, WPARAM, LPARAM, BOOL&);
+	LRESULT OnPaintFromBuffer(UINT, WPARAM dc, LPARAM, BOOL& handled);
+	void RenderBufferRect(const CRect& rect, CDCHandle dc);
+	bool InBlockColumn(const CRect& rect) const;
+	LRESULT OnEraseBeforePaintFromBuffer(UINT, WPARAM, LPARAM, BOOL& handled);
+	bool FixedOverlayPresent() override;
+	// The panel's picture in memory (OnPaintFromBuffer).
+	struct PaintBuffer {
+		CDC dc;
+		CBitmap bitmap;
+		HBITMAP old = nullptr;
+		CSize size;
+		~PaintBuffer();
+		void Release();
+		bool Fit(HDC screen, CSize clientSize);
+	};
+	PaintBuffer m_paintBuffer;
+	bool m_paintingFromBuffer = false;
+	// Rows just outside the view are drawn ahead (WarmRows) into the row cache, so they are copied, not drawn, when they
+	// scroll in. The rows from first to last, in pixels from the top of the list, have been drawn so; nothing while
+	// m_warm is empty. ForgetWarmRows forgets them and the row cache, and starts drawing ahead again.
+	struct WarmRange { int first; int last; size_t itemCount; };
+	std::optional<WarmRange> m_warm;
+	PaintBuffer m_warmBuffer;
+	bool m_warming = false;
+	static constexpr UINT_PTR kWarmTimer = 0x47505757;
+	// At rest: a slice of drawing ahead every kWarmIdleMs, each up to kWarmIdleSliceMs long.
+	static constexpr UINT kWarmIdleMs = 30;
+	static constexpr double kWarmIdleSliceMs = 4.0;
+	// While coasting, drawing ahead stops this long before the next frame is due.
+	static constexpr double kWarmMarginMs = 1.5;
+	bool WarmRows(double deadlineMs, int direction);
+	void ForgetWarmRows();
+	LRESULT OnWarmTimer(UINT, WPARAM timer, LPARAM, BOOL& handled);
+	// The rectangle being drawn lies in a cover or info column, where the blocks cover the rows (RenderBufferRect).
+	bool m_rowsHidden = false;
+	// The list control marked the whole panel for a scroll; the copy was moved instead (FixedOverlayPresent).
+	bool m_scrollMovesBuffer = false;
+	// The next paint copies the whole picture to the screen: a scroll moved the copy and not the screen.
+	bool m_blitWholeBuffer = false;
 	LRESULT OnSmoothScrollTimer(UINT, WPARAM timer, LPARAM, BOOL& handled);
 	void StopSmoothScroll();
 	// The sort arrow a header click puts on its column stays this long, then fades out (OnColumnHeaderClick).

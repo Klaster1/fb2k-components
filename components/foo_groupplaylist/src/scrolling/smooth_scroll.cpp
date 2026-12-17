@@ -5,6 +5,7 @@
 
 #include "scrolling/smooth_scroll.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <limits>
@@ -20,25 +21,6 @@ namespace {
 double NowMs() {
 	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-
-// Average time the last frames took to paint.
-class FrameTimeAverager {
-public:
-	void Add(double frameTime) {
-		m_sum -= m_times[m_index];
-		m_times[m_index] = frameTime;
-		m_sum += frameTime;
-		m_index = (m_index + 1) % m_times.size();
-		if (m_count < m_times.size()) ++m_count;
-	}
-	double Average() const { return m_count == 0 ? 0.0 : m_sum / m_count; }
-
-private:
-	std::array<double, 25> m_times{};
-	double m_sum = 0;
-	size_t m_index = 0;
-	size_t m_count = 0;
-};
 
 // Shortest of the last times between display refreshes.
 class FrameTimeMinimum {
@@ -87,7 +69,7 @@ void NameThisThread(const wchar_t* name) {
 
 } // namespace
 
-void SmoothScrollTimingThread::Start(std::function<void()> onTick) {
+void SmoothScrollTimingThread::Start(std::function<void(double shownMs)> onTick) {
 	m_active.store(true, std::memory_order_release);
 	if (m_thread) return;
 
@@ -96,11 +78,9 @@ void SmoothScrollTimingThread::Start(std::function<void()> onTick) {
 		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 		{
 			CComPtr<IDXGIOutput> output = PrimaryOutput();
-			FrameTimeAverager paintTimes;
 			FrameTimeMinimum refreshTimes;
 			double lastRefresh = NowMs() - 16.0;
 			double refreshTime = 0;
-			bool wasActive = false;
 
 			const auto waitForRefresh = [&] {
 				if (!output || FAILED(output->WaitForVBlank())) DwmFlush();
@@ -117,18 +97,9 @@ void SmoothScrollTimingThread::Start(std::function<void()> onTick) {
 				if (stop.stop_requested()) break;
 
 				if (m_active.load(std::memory_order_acquire)) {
-					// A new animation is not slowed by how long the frames of an earlier one took.
-					if (!wasActive) paintTimes = FrameTimeAverager();
-					wasActive = true;
-					if (!needToSleep) {
-						const int skip = smooth_scroll::RefreshesToSkip(paintTimes.Average(), refreshTimes.Minimum());
-						for (int i = 0; i < skip && !stop.stop_requested(); ++i) waitForRefresh();
-					}
-					const double frameStart = NowMs();
-					onTick();
-					paintTimes.Add(NowMs() - frameStart);
-				} else {
-					wasActive = false;
+					// The frame is shown on the next refresh. Before a refresh is measured, it is shown now.
+					const double refresh = refreshTimes.Minimum();
+					onTick(needToSleep || refresh > 1000.0 ? NowMs() : lastRefresh + refresh);
 				}
 				if (needToSleep) Sleep(15);
 			}
@@ -156,7 +127,7 @@ void SmoothScrollHelper::DeltaScroll(int delta, const smooth_scroll::InertiaPara
 	Push(*m_momentum, delta, now, inertia);
 	const bool hadThread = m_timingThread.HasThread();
 	StartTimerThread();
-	if (!hadThread) OnMessage();
+	if (!hadThread) OnMessage(NowMs());
 }
 
 void SmoothScrollHelper::AbandonAnimation() {
@@ -172,13 +143,13 @@ bool SmoothScrollHelper::ShouldAnimateWheel(int wheelDelta) {
 	return smooth_scroll::ShouldAnimateWheel(m_wheelHistory, wheelDelta, GetTickCount64());
 }
 
-void SmoothScrollHelper::OnMessage() {
-	if (m_timingThread.IsActive() && m_momentum) Coast();
+void SmoothScrollHelper::OnMessage(double shownMs) {
+	if (m_timingThread.IsActive() && m_momentum) Coast(shownMs);
 }
 
 // Inertia: coasts to this frame's position. Ends when the coasting is spent or the view reached the top or the bottom.
-void SmoothScrollHelper::Coast() {
-	smooth_scroll::Advance(*m_momentum, NowMs());
+void SmoothScrollHelper::Coast(double shownMs) {
+	smooth_scroll::Advance(*m_momentum, shownMs);
 	const int asked = static_cast<int>(std::lround(m_momentum->position));
 	m_handleScroll(asked);
 	if (!m_momentum) return;  // handleScroll ended it
@@ -200,7 +171,10 @@ void SmoothScrollHelper::StartTimerThread() {
 	StopShutdownTimer();
 	const HWND wnd = m_wnd;
 	const UINT message = m_messageId;
-	m_timingThread.Start([wnd, message] { SendMessageTimeout(wnd, message, 0, 0, SMTO_BLOCK, 50, nullptr); });
+	// The time the frame is shown goes in lParam, in microseconds of the steady clock.
+	m_timingThread.Start([wnd, message](double shownMs) {
+		SendMessageTimeout(wnd, message, 0, static_cast<LPARAM>(std::llround(shownMs * 1000.0)), SMTO_BLOCK, 50, nullptr);
+	});
 }
 
 void SmoothScrollHelper::PauseTimerThread() {

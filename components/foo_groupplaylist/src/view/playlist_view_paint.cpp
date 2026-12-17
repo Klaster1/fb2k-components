@@ -321,7 +321,154 @@ void PlaylistView::RenderGroupHeaderText2(size_t baseItem, const CRect& headerRe
 	}
 }
 
+// The panel keeps a copy of its picture in memory, the same size as the panel. Each paint draws what Windows marked
+// into the copy, one marked rectangle at a time, and copies the result to the screen. The list control alone draws
+// the box around everything marked: a scroll step marks a strip at one edge and the pinned parts at the top, and that
+// box is the whole panel, every row laid out again on every frame.
+// A scroll moves the copy (OnViewOriginChange), never the screen, and the finished frame reaches the screen in one
+// copy, so the pinned header and cover never show at a moved place for a frame.
+// A region of more rectangles than this is drawn as its box.
+constexpr DWORD kMaxPaintRects = 16;
+
+PlaylistView::PaintBuffer::~PaintBuffer() {
+	Release();
+}
+
+void PlaylistView::PaintBuffer::Release() {
+	if (dc && old) dc.SelectBitmap(old);
+	old = nullptr;
+	if (bitmap) bitmap.DeleteObject();
+	if (dc) dc.DeleteDC();
+	size = CSize(0, 0);
+}
+
+// True when the copy was made new, so all of it is drawn.
+bool PlaylistView::PaintBuffer::Fit(HDC screen, CSize clientSize) {
+	if (dc && size == clientSize) return false;
+	Release();
+	dc.CreateCompatibleDC(screen);
+	// A DIB section lives in the process's memory. Each text draw copies its box out of the copy and back
+	// (TextPainter), and a device bitmap would make each of those a read back from the display driver.
+	BITMAPINFO info = {};
+	info.bmiHeader.biSize = sizeof(info.bmiHeader);
+	info.bmiHeader.biWidth = clientSize.cx;
+	info.bmiHeader.biHeight = -clientSize.cy;
+	info.bmiHeader.biPlanes = 1;
+	info.bmiHeader.biBitCount = 32;
+	info.bmiHeader.biCompression = BI_RGB;
+	void* bits = nullptr;
+	bitmap.Attach(CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+	old = dc.SelectBitmap(bitmap);
+	size = clientSize;
+	return true;
+}
+
+namespace {
+
+std::vector<CRect> RegionRects(HRGN region, const CRect& box) {
+	const DWORD size = GetRegionData(region, 0, nullptr);
+	if (size == 0) return { box };
+	std::vector<BYTE> buffer(size);
+	auto* data = reinterpret_cast<RGNDATA*>(buffer.data());
+	if (GetRegionData(region, size, data) == 0 || data->rdh.nCount == 0 || data->rdh.nCount > kMaxPaintRects) return { box };
+	const RECT* rects = reinterpret_cast<const RECT*>(data->Buffer);
+	return std::vector<CRect>(rects, rects + data->rdh.nCount);
+}
+
+} // namespace
+
+LRESULT PlaylistView::OnPaintFromBuffer(UINT, WPARAM dc, LPARAM, BOOL& handled) {
+	handled = FALSE;
+	if (dc) return 0;
+	CRect client;
+	GetClientRect(client);
+	if (client.IsRectEmpty()) return 0;
+	handled = TRUE;
+	CRgn update;
+	update.CreateRectRgn(0, 0, 0, 0);
+	GetUpdateRgn(update, FALSE);
+	const bool wholeScreen = std::exchange(m_blitWholeBuffer, false);
+	pfc::vartoggle_t<bool> painting(m_paintingFromBuffer, true);
+	CPaintDC paint(m_hWnd);
+	CRect box;
+	if (m_paintBuffer.Fit(paint.m_hDC, client.Size())) {
+		update.SetRectRgn(client.left, client.top, client.right, client.bottom);
+	}
+	{
+		// What a scroll marked shows rows as they were; anything else marked is a change of content.
+		CRgn changed;
+		changed.CreateRectRgn(0, 0, 0, 0);
+		changed.CopyRgn(update);
+		if (!m_scrollMarks.IsNull()) {
+			changed.CombineRgn(changed, m_scrollMarks, RGN_DIFF);
+			m_scrollMarks.SetRectRgn(0, 0, 0, 0);
+		}
+		ForgetDrawnRows(changed);
+	}
+	update.GetRgnBox(box);
+	CDCHandle buffer(m_paintBuffer.dc);
+	for (const CRect& rect : RegionRects(update, box)) RenderBufferRect(rect, buffer);
+	if (wholeScreen) {
+		CClientDC screen(m_hWnd);
+		screen.BitBlt(0, 0, client.Width(), client.Height(), buffer, 0, 0, SRCCOPY);
+	} else {
+		paint.BitBlt(box.left, box.top, box.Width(), box.Height(), buffer, box.left, box.top, SRCCOPY);
+	}
+	return 0;
+}
+
+// Draws one marked rectangle, without the rows nobody sees. The pinned header is opaque, so under it only the header
+// is drawn. In a cover or info column the blocks paint over their rows, so there the rows are left out.
+void PlaylistView::RenderBufferRect(const CRect& rect, CDCHandle dc) {
+	const auto render = [&](const CRect& part) {
+		if (part.IsRectEmpty()) return;
+		DCStateScope state(dc);
+		dc.IntersectClipRect(part);
+		RenderBackground(dc, part);
+		RenderRect(part, dc);
+	};
+	pfc::vartoggle_t<bool> rowsHidden(m_rowsHidden, InBlockColumn(rect));
+	if (const std::optional<PinnedHeader> pinned = FindPinnedHeader()) {
+		CRect covered;
+		if (covered.IntersectRect(rect, pinned->rect) && covered.left == rect.left && covered.right == rect.right) {
+			{
+				DCStateScope state(dc);
+				dc.IntersectClipRect(covered);
+				RenderOverlay2(covered, dc);
+			}
+			render(CRect(rect.left, rect.top, rect.right, covered.top));
+			render(CRect(rect.left, covered.bottom, rect.right, rect.bottom));
+			return;
+		}
+	}
+	render(rect);
+}
+
+// The rectangle lies inside one cover or info column of a grouped list.
+bool PlaylistView::InBlockColumn(const CRect& rect) const {
+	if (m_ungrouped || GetItemCount() == 0 || GetItemCount() != m_groups.ItemCount()) return false;
+	for (size_t column = 0; column < kFirstTrackColumn && column < GetColumnCount(); ++column) {
+		const CRect cell = GetSubItemRect(0, column);
+		if (rect.left >= cell.left && rect.right <= cell.right) return true;
+	}
+	return false;
+}
+
+// The copy covers every marked pixel, so the erase Windows asks for at the start of the paint is skipped.
+LRESULT PlaylistView::OnEraseBeforePaintFromBuffer(UINT, WPARAM, LPARAM, BOOL& handled) {
+	handled = m_paintingFromBuffer;
+	return FALSE;
+}
+
+// The list control asks this before it scrolls. True: it marks the whole panel for drawing instead of moving the
+// screen's pixels, and OnViewOriginChange moves the copy and marks only what the move changed.
+bool PlaylistView::FixedOverlayPresent() {
+	m_scrollMovesBuffer = m_hWnd && (m_settings.pinHeaders || m_animatingWheel);
+	return m_scrollMovesBuffer;
+}
+
 void PlaylistView::ListHandleResize() noexcept {
+	ForgetWarmRows();
 	__super::ListHandleResize();
 	CRect client;
 	GetClientRect(client);
@@ -392,6 +539,7 @@ int PlaylistView::GetItemHeight2Content(size_t item, int) const {
 }
 
 void PlaylistView::RenderItem(t_size item, const CRect& itemRect, const CRect& updateRect, CDCHandle dc) {
+	if (m_rowsHidden) return;
 	const int labelHeight = item < m_groups.ItemCount() ? LabelLinesAbove(item) * GetItemHeight() : 0;
 	if (labelHeight == 0) {
 		RenderTrackRow(item, itemRect, updateRect, dc);
@@ -409,7 +557,138 @@ void PlaylistView::RenderItem(t_size item, const CRect& itemRect, const CRect& u
 // As the list control draws a row, except for the selection. The list control draws a selected row in the style of
 // Windows' own lists, which frames every row and so puts a dark line between selected rows. Here a selected row is
 // filled flat with a pale tint, so a run of selected tracks reads as one block, as in the original.
+PlaylistView::RowCache::~RowCache() {
+	Release();
+}
+
+void PlaylistView::RowCache::Release() {
+	if (dc && old) dc.SelectBitmap(old);
+	old = nullptr;
+	if (bitmap) bitmap.DeleteObject();
+	if (dc) dc.DeleteDC();
+	rowSize = CSize(0, 0);
+	slots.clear();
+	slotOfItem.clear();
+}
+
+// What a drawn row depends on besides its content: selection, focus and the playing track. Nothing when the row
+// changes from frame to frame (a moving column, the playing track's time, a star under the pointer or popping).
+std::optional<uint32_t> PlaylistView::RowLook(t_size item) const {
+	if (ColumnsMoving() || IsPlayingItem(item)) return std::nullopt;
+	if (const std::optional<StarPosition>& hover = m_starHover.Position(); hover && hover->item == item) return std::nullopt;
+	if (m_pop && m_pop->item == item) return std::nullopt;
+	const bool weHaveFocus = ::GetFocus() == m_hWnd;
+	return (IsItemSelected(item) ? 1u : 0u) | (weHaveFocus ? 2u : 0u) | (weHaveFocus && IsItemFocused(item) ? 4u : 0u);
+}
+
+void PlaylistView::ForgetDrawnRows() {
+	m_rowCache.slots.assign(m_rowCache.slots.size(), RowSlot{});
+	m_rowCache.slotOfItem.clear();
+}
+
+// Forgets the rows under a changed part of the window. Changes in the cover and info columns leave the rows as they
+// were: those columns are drawn over the rows.
+void PlaylistView::ForgetDrawnRows(const CRgn& changed) {
+	if (m_rowCache.slotOfItem.empty()) return;
+	CRect box;
+	if (changed.GetRgnBox(box) == NULLREGION) return;
+	CRect client;
+	GetClientRect(client);
+	CRect rows = client;
+	if (!m_ungrouped && GetColumnCount() > kFirstTrackColumn) rows.left = GetSubItemRect(0, kFirstTrackColumn).left;
+	CRgn trackPart;
+	trackPart.CreateRectRgnIndirect(rows);
+	if (trackPart.CombineRgn(trackPart, changed, RGN_AND) == NULLREGION) return;
+	trackPart.GetRgnBox(box);
+	if (box.top <= client.top && box.bottom >= client.bottom) {
+		ForgetDrawnRows();
+		return;
+	}
+	for (auto it = m_rowCache.slotOfItem.begin(); it != m_rowCache.slotOfItem.end();) {
+		const CRect row = RectAbsToClient(GetItemRectAbs(it->first));
+		CRect overlap;
+		if (it->first < GetItemCount() && !(overlap.IntersectRect(row, box) && trackPart.RectInRegion(row))) {
+			++it;
+			continue;
+		}
+		m_rowCache.slots[it->second] = RowSlot{};
+		it = m_rowCache.slotOfItem.erase(it);
+	}
+}
+
+void PlaylistView::MarkScrolled(HRGN region) {
+	if (m_scrollMarks.IsNull()) m_scrollMarks.CreateRectRgn(0, 0, 0, 0);
+	m_scrollMarks.CombineRgn(m_scrollMarks, region, RGN_OR);
+}
+
+void PlaylistView::MarkScrolled(const CRect& rect) {
+	CRgn add;
+	add.CreateRectRgnIndirect(rect);
+	MarkScrolled(add);
+}
+
+// A row seen before is copied from its slot. A new one is drawn into a free slot, then copied.
 void PlaylistView::RenderTrackRow(t_size item, const CRect& rowRect, const CRect& updateRect, CDCHandle dc) {
+	const std::optional<uint32_t> look = RowLook(item);
+	if (!look || rowRect.IsRectEmpty()) {
+		DrawTrackRow(item, rowRect, updateRect, dc);
+		return;
+	}
+	RowCache& cache = m_rowCache;
+	const CSize rowSize = rowRect.Size();
+	if (cache.rowSize != rowSize || !cache.dc) {
+		cache.Release();
+		CRect client;
+		GetClientRect(client);
+		const size_t perScreen = static_cast<size_t>(client.Height() / (std::max)(1L, rowSize.cy)) + 2;
+		const size_t count = perScreen * 3 + 16;
+		CClientDC screen(m_hWnd);
+		cache.dc.CreateCompatibleDC(screen);
+		BITMAPINFO info = {};
+		info.bmiHeader.biSize = sizeof(info.bmiHeader);
+		info.bmiHeader.biWidth = rowSize.cx;
+		info.bmiHeader.biHeight = -static_cast<LONG>(rowSize.cy * count);
+		info.bmiHeader.biPlanes = 1;
+		info.bmiHeader.biBitCount = 32;
+		info.bmiHeader.biCompression = BI_RGB;
+		void* bits = nullptr;
+		cache.bitmap.Attach(CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+		if (!cache.bitmap) {
+			cache.Release();
+			DrawTrackRow(item, rowRect, updateRect, dc);
+			return;
+		}
+		cache.old = cache.dc.SelectBitmap(cache.bitmap);
+		cache.rowSize = rowSize;
+		cache.slots.assign(count, RowSlot{});
+	}
+	size_t slot = SIZE_MAX;
+	if (const auto found = cache.slotOfItem.find(item); found != cache.slotOfItem.end()) slot = found->second;
+	const bool hit = slot != SIZE_MAX && cache.slots[slot].look == *look;
+	if (!hit) {
+		if (slot == SIZE_MAX) {
+			slot = 0;
+			for (size_t s = 1; s < cache.slots.size(); ++s) {
+				if (cache.slots[s].lastUse < cache.slots[slot].lastUse) slot = s;
+			}
+			if (cache.slots[slot].item != SIZE_MAX) cache.slotOfItem.erase(cache.slots[slot].item);
+			cache.slotOfItem[item] = slot;
+		}
+		cache.slots[slot].item = item;
+		cache.slots[slot].look = *look;
+		// The slot gets the row as the window would show it: the background, then the whole row.
+		CDCHandle slotDC(cache.dc);
+		DCStateScope state(slotDC);
+		slotDC.SetViewportOrg(-rowRect.left, static_cast<int>(slot) * rowSize.cy - rowRect.top);
+		slotDC.IntersectClipRect(rowRect);
+		RenderBackground(slotDC, rowRect);
+		DrawTrackRow(item, rowRect, rowRect, slotDC);
+	}
+	cache.slots[slot].lastUse = ++cache.clock;
+	dc.BitBlt(rowRect.left, rowRect.top, rowSize.cx, rowSize.cy, cache.dc, 0, static_cast<int>(slot) * rowSize.cy, SRCCOPY);
+}
+
+void PlaylistView::DrawTrackRow(t_size item, const CRect& rowRect, const CRect& updateRect, CDCHandle dc) {
 	const bool weHaveFocus = ::GetFocus() == m_hWnd;
 	const COLORREF fill = IsItemSelected(item) ? SelectionFill(weHaveFocus) : GetSysColorHook(colorBackground);
 	CRect selectionRect = rowRect;
@@ -548,6 +827,8 @@ bool PlaylistView::IsOnPinnedHeader(CPoint clientPoint) const {
 
 // Drawn over the rows after them, as the list control draws its drop marks.
 void PlaylistView::RenderOverlay2(const CRect& updateRect, CDCHandle dc) {
+	// Rows drawn ahead need no pinned header or drop line, and the drop line keeps where it was last drawn.
+	if (m_warming) return;
 	if (const std::optional<PinnedHeader> pinned = FindPinnedHeader()) {
 		const CRect client = GetClientRectHook();
 		CRect band(client.left, (std::max)(pinned->rect.top, client.top), client.right, pinned->rect.bottom);

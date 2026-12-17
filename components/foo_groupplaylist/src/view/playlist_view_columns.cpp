@@ -328,6 +328,7 @@ void PlaylistView::RebuildColumns() {
 	}
 	FitTrackColumns();
 	ReloadData();
+	ForgetWarmRows();
 }
 
 // The columns a playlist remembers (SerializeColumnLayout), or nothing for one that keeps the panel's.

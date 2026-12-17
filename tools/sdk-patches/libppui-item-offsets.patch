@@ -1,0 +1,137 @@
+diff --git a/libPPUI/CListControl.cpp b/libPPUI/CListControl.cpp
+index 714e1f9..12d892e 100644
+--- a/libPPUI/CListControl.cpp
++++ b/libPPUI/CListControl.cpp
+@@ -182,7 +182,10 @@ static CPoint ClipPointToRect(CPoint const & p_pt,CRect const & p_rect) {
+ 
+ void CListControlImpl::MoveViewOriginNoClip(CPoint p_target) {
+ 	UpdateWindow();
+-	PrepLayoutCache(p_target);
++	// Changed for foo_groupplaylist (tools/sdk-patches): greedy layout lays out every item when the items or their
++	// heights change (OnViewAreaChanged, ReloadItems, ReloadData), and a move changes neither. Walking every item again
++	// on each move made a scroll step through a playlist of 35,000 items cost 4 ms.
++	if (!m_greedyGroupLayout) PrepLayoutCache(p_target);
+ 	const CPoint old = m_viewOrigin;
+ 	m_viewOrigin = p_target;
+ 
+@@ -214,7 +217,8 @@ CPoint CListControlImpl::ClipViewOrigin(CPoint p_origin) const {
+ 	return ClipPointToRect(p_origin,GetValidViewOriginArea());
+ }
+ void CListControlImpl::MoveViewOrigin(CPoint p_target) {
+-	PrepLayoutCache(p_target);
++	// Changed for foo_groupplaylist (tools/sdk-patches): see MoveViewOriginNoClip.
++	if (!m_greedyGroupLayout) PrepLayoutCache(p_target);
+ 	MoveViewOriginNoClip(ClipViewOrigin(p_target));
+ }
+ 
+@@ -687,11 +691,11 @@ bool CListControlImpl::PrepLayoutCache(CPoint& ptOrigin, size_t indexLo, size_t
+ 		int yDelta = 0;
+ 		auto group = this->GetItemGroup(item);
+ 		if (group != prevGroup) {
+-			if (m_groupHeaders.insert(item).second) bChanged = true;
++			if (m_groupHeaders.insert(item).second) { bChanged = true; LayoutMapsChanged(); }
+ 			if (gh < 0) gh = GetGroupHeaderHeight();
+ 			yDelta += gh;
+ 		} else {
+-			if (m_groupHeaders.erase(item) > 0) bChanged = true;
++			if (m_groupHeaders.erase(item) > 0) { bChanged = true; LayoutMapsChanged(); }
+ 		}
+ 		prevGroup = group;
+ 
+@@ -701,6 +705,7 @@ bool CListControlImpl::PrepLayoutCache(CPoint& ptOrigin, size_t indexLo, size_t
+ 			if (iter != m_varItemHeights.end()) {
+ 				m_varItemHeights.erase(iter);
+ 				bChanged = true;
++				LayoutMapsChanged();
+ 			}
+ 			if (ih < 0) ih = this->GetItemHeight();
+ 			yDelta += ih;
+@@ -708,9 +713,11 @@ bool CListControlImpl::PrepLayoutCache(CPoint& ptOrigin, size_t indexLo, size_t
+ 			if (iter == m_varItemHeights.end()) {
+ 				m_varItemHeights[item] = varHeight;
+ 				bChanged = true;
++				LayoutMapsChanged();
+ 			} else if ( iter->second != varHeight ) {
+ 				iter->second = varHeight;
+ 				bChanged = true;
++				LayoutMapsChanged();
+ 			}
+ 		
+ 			yDelta += varHeight;
+@@ -770,8 +777,39 @@ int CListControlImpl::GetItemBottomOffsetAbs(size_t item) const {
+ 	return GetItemOffsetAbs(item) + GetItemHeightCached(item);
+ }
+ 
++// Changed for foo_groupplaylist (tools/sdk-patches): built from the two maps with the sums GetItemOffsetAbs2 walks.
++const std::vector<int>* CListControlImpl::ItemOffsets() const {
++	const size_t count = GetItemCount();
++	const int itemHeight = GetItemHeight();
++	const int headerHeight = GetGroupHeaderHeight();
++	if (m_itemOffsetsValid && m_itemOffsets.size() == count + 1 && m_itemOffsetsItemHeight == itemHeight && m_itemOffsetsHeaderHeight == headerHeight) {
++		return &m_itemOffsets;
++	}
++	m_itemOffsets.assign(count + 1, 0);
++	auto var = m_varItemHeights.begin();
++	auto header = m_groupHeaders.begin();
++	int acc = 0;
++	for (size_t item = 0; item <= count; ++item) {
++		// The headers at or above this item, then this item's top.
++		while (header != m_groupHeaders.end() && *header <= item) { acc += headerHeight; ++header; }
++		m_itemOffsets[item] = acc;
++		if (item == count) break;
++		while (var != m_varItemHeights.end() && var->first < item) ++var;
++		if (var != m_varItemHeights.end() && var->first == item) acc += (var->second > 0 ? var->second : 0);
++		else acc += itemHeight;
++	}
++	m_itemOffsetsItemHeight = itemHeight;
++	m_itemOffsetsHeaderHeight = headerHeight;
++	m_itemOffsetsValid = true;
++	return &m_itemOffsets;
++}
++
+ int CListControlImpl::GetItemOffsetAbs2(size_t base, size_t item) const {
+ 	// Also valid with item == GetItemCount()
++	if (item <= GetItemCount() && (base == SIZE_MAX || base <= item)) {
++		const std::vector<int>& offsets = *ItemOffsets();
++		return offsets[item] - (base == SIZE_MAX ? 0 : offsets[base]);
++	}
+ 	size_t varcount = 0;
+ 	int acc = 0;
+ 	const bool baseValid = (base != SIZE_MAX);
+@@ -1402,6 +1440,7 @@ bool CListControlImpl::ItemFromPoint(CPoint const & p_pt, t_size & p_item) const
+ void CListControlImpl::ReloadData() {
+ 	this->m_varItemHeights.clear();
+ 	this->m_groupHeaders.clear();
++	LayoutMapsChanged();
+ 	OnViewAreaChanged(); 
+ }
+ 
+@@ -1417,6 +1456,7 @@ void CListControlImpl::ReloadItems(pfc::bit_array const & mask) {
+ 		if (hNew != hOld) {
+ 			m_varItemHeights[idx] = hNew;
+ 			bReLayout = true;
++			LayoutMapsChanged();
+ 		}
+ 	});
+ 	if (bReLayout) {
+diff --git a/libPPUI/CListControl.h b/libPPUI/CListControl.h
+index 9ccfb9a..7c02cd8 100644
+--- a/libPPUI/CListControl.h
++++ b/libPPUI/CListControl.h
+@@ -326,6 +326,16 @@ private:
+ 	bool PrepLayoutCache(CPoint & ptOrigin, size_t indexLo = SIZE_MAX, size_t indexHi = SIZE_MAX);
+ 	std::map<size_t, int> m_varItemHeights;
+ 	std::set<size_t> m_groupHeaders;
++	// Changed for foo_groupplaylist (tools/sdk-patches): the top of each item, m_itemOffsets[i] == GetItemOffsetAbs(i)
++	// for i up to GetItemCount(). Walking both maps from the start for every lookup made a scroll frame in a playlist
++	// of thousands of variable-height items cost milliseconds. Rebuilt on the next lookup after a map, the item count
++	// or a height changes.
++	mutable std::vector<int> m_itemOffsets;
++	mutable bool m_itemOffsetsValid = false;
++	mutable int m_itemOffsetsItemHeight = -1;
++	mutable int m_itemOffsetsHeaderHeight = -1;
++	const std::vector<int>* ItemOffsets() const;
++	void LayoutMapsChanged() { m_itemOffsetsValid = false; }
+ 	
+ 	size_t FindGroupBaseCached(size_t itemFor) const;
+ 	size_t FindGroupBase(size_t itemFor) const;
